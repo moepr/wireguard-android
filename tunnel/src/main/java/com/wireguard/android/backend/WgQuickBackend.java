@@ -15,6 +15,7 @@ import com.wireguard.android.util.RootShell;
 import com.wireguard.android.util.ToolsInstaller;
 import com.wireguard.config.Config;
 import com.wireguard.config.InetEndpoint;
+import com.wireguard.config.Peer;
 import com.wireguard.config.SrvTxtResolver;
 import com.wireguard.crypto.Key;
 import com.wireguard.util.NonNullForAll;
@@ -35,8 +36,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import androidx.annotation.Nullable;
 
@@ -48,12 +51,22 @@ import androidx.annotation.Nullable;
 @NonNullForAll
 public final class WgQuickBackend implements Backend {
     private static final String TAG = "WireGuard/WgQuickBackend";
+    /** 未配置 HandshakeTimeout 时的默认值（对齐 windows：5 分钟） */
+    private static final int DEFAULT_HANDSHAKE_TIMEOUT_SEC = 300;
+    /** 重连专用线程，避免监视器线程里 stopHandshakeMonitor() 把自己 shutdownNow */
+    private static final ExecutorService RECONNECT_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        final Thread t = new Thread(r, "WgReconnectWorker");
+        t.setDaemon(true);
+        return t;
+    });
     private final File localTemporaryDir;
     private final RootShell rootShell;
     private final Map<Tunnel, Config> runningConfigs = new HashMap<>();
     private final ToolsInstaller toolsInstaller;
     private boolean multipleTunnels;
     @Nullable private ScheduledExecutorService handshakeMonitor;
+    private final AtomicBoolean reconnectInFlight = new AtomicBoolean(false);
+    private volatile long monitorStartMillis = 0;
 
     public WgQuickBackend(final Context context, final RootShell rootShell, final ToolsInstaller toolsInstaller) {
         localTemporaryDir = new File(context.getCacheDir(), "tmp");
@@ -241,7 +254,18 @@ public final class WgQuickBackend implements Backend {
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");
         try {
             try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {
-                stream.write(config.toWgQuickString().getBytes(StandardCharsets.UTF_8));
+                // wg-quick 不识别 HandshakeTimeout，喂给它的临时 conf 必须过滤掉该行，
+                // 但持久化文件（FileConfigStore）仍保留该参数。
+                final StringBuilder sb = new StringBuilder();
+                for (final String line : config.toWgQuickString().split("\n")) {
+                    if (line.trim().regionMatches(true, 0, "HandshakeTimeout", 0, "HandshakeTimeout".length())) {
+                        final String rest = line.trim().substring("HandshakeTimeout".length()).trim();
+                        if (rest.isEmpty() || rest.startsWith("="))
+                            continue;
+                    }
+                    sb.append(line).append('\n');
+                }
+                stream.write(sb.toString().getBytes(StandardCharsets.UTF_8));
             }
             String command = String.format("wg-quick %s '%s'",
                     state.toString().toLowerCase(Locale.ENGLISH), tempFile.getAbsolutePath());
@@ -293,50 +317,80 @@ public final class WgQuickBackend implements Backend {
 
     private void startHandshakeMonitor(final Tunnel tunnel, final Config config) {
         final Optional<Integer> timeoutOpt = config.getInterface().getHandshakeTimeout();
-        if (timeoutOpt.isEmpty())
-            return;
-        final long timeoutSec = timeoutOpt.get();
+        final long timeoutSec = timeoutOpt.orElse(DEFAULT_HANDSHAKE_TIMEOUT_SEC);
         if (timeoutSec <= 0)
             return;
         stopHandshakeMonitor();
+        monitorStartMillis = System.currentTimeMillis();
         handshakeMonitor = Executors.newSingleThreadScheduledExecutor(r -> {
             final Thread t = new Thread(r, "WgHandshakeMonitor");
             t.setDaemon(true);
             return t;
         });
+        final long checkPeriodSec = Math.max(5, Math.min(30, Math.max(timeoutSec / 4, 5)));
         handshakeMonitor.scheduleWithFixedDelay(() -> {
             try {
                 if (getState(tunnel) != State.UP)
                     return;
                 final Statistics stats = getStatistics(tunnel);
                 final long now = System.currentTimeMillis();
+
+                // 握手超时（含从未握手）。TXT 泛解析不主动探测：
+                // 超时后 performReconnect 会 resetResolution，下次解析用新时间戳前缀查 TXT。
                 boolean needReconnect = false;
                 for (final Key key : stats.peers()) {
                     final Statistics.PeerStats peerStats = stats.peer(key);
                     if (peerStats == null) continue;
                     final long lastHandshake = peerStats.latestHandshakeEpochMillis();
-                    if (lastHandshake > 0) {
-                        final long elapsed = now - lastHandshake;
-                        if (elapsed > timeoutSec * 1000L) {
-                            Log.w(TAG, "Handshake timeout for peer " + key.toBase64()
-                                    + " (elapsed=" + (elapsed / 1000) + "s, timeout=" + timeoutSec + "s). Reconnecting...");
-                            needReconnect = true;
-                        }
+                    final long elapsed = lastHandshake > 0
+                            ? now - lastHandshake
+                            : (monitorStartMillis > 0 ? now - monitorStartMillis : 0);
+                    if (elapsed > timeoutSec * 1000L) {
+                        Log.w(TAG, "Handshake timeout for peer " + key.toBase64()
+                                + " (lastHandshake=" + lastHandshake + ", elapsed="
+                                + (elapsed / 1000) + "s, timeout=" + timeoutSec + "s). Reconnecting...");
+                        needReconnect = true;
                     }
                 }
-                if (needReconnect) {
-                    Log.i(TAG, "Performing handshake timeout reconnection for " + tunnel.getName());
-                    try {
-                        setState(tunnel, State.DOWN, null);
-                        setState(tunnel, State.UP, config);
-                    } catch (final Exception e) {
-                        Log.w(TAG, "Handshake timeout reconnection failed", e);
-                    }
+                if (needReconnect && reconnectInFlight.compareAndSet(false, true)) {
+                    final Config configToReconnect = config;
+                    RECONNECT_EXECUTOR.execute(() -> {
+                        try {
+                            performReconnect(tunnel, configToReconnect);
+                        } finally {
+                            reconnectInFlight.set(false);
+                        }
+                    });
                 }
             } catch (final Exception e) {
                 Log.w(TAG, "Handshake monitor error", e);
             }
-        }, timeoutSec, Math.max(timeoutSec / 2, 10), TimeUnit.SECONDS);
+        }, Math.min(timeoutSec, checkPeriodSec), checkPeriodSec, TimeUnit.SECONDS);
+    }
+
+    private void performReconnect(final Tunnel tunnel, final Config config) {
+        try {
+            if (getState(tunnel) != State.UP)
+                return;
+            Log.i(TAG, "Performing handshake timeout reconnection for " + tunnel.getName());
+            // 重置 DNS 缓存，让 SRV/TXT 主机会重新解析。
+            for (final Peer peer : config.getPeers()) {
+                peer.getEndpoint().ifPresent(InetEndpoint::resetResolution);
+            }
+            stopHandshakeMonitor();
+            // 直接走内部方法，绕开 setState 的 snapshot 逻辑，
+            // 避免把正在重连的隧道重复 DOWN 一遍导致失败。
+            setStateInternal(tunnel, config, State.DOWN);
+            setStateInternal(tunnel, config, State.UP);
+        } catch (final Exception e) {
+            Log.w(TAG, "Handshake timeout reconnection failed", e);
+            try {
+                setStateInternal(tunnel, config, State.UP);
+                startHandshakeMonitor(tunnel, config);
+            } catch (final Exception e2) {
+                Log.w(TAG, "Failed to restore tunnel after reconnect failure", e2);
+            }
+        }
     }
 
     private void stopHandshakeMonitor() {

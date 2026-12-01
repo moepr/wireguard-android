@@ -130,8 +130,10 @@ public final class InetEndpoint {
      */
     public void resetResolution() {
         synchronized (lock) {
+            // 只让缓存过期，强制下次 getResolved() 重新解析（泛解析会用新时间戳前缀绕过 DNS 缓存）。
+            // 不清空 resolved：若新前缀解析失败，仍能回退到上一次成功的地址，
+            // 对齐 windows 端"失败不覆盖旧端点"的修复，避免重连时把 peer 的 endpoint 弄丢。
             lastResolution = Instant.EPOCH;
-            resolved = null;
         }
     }
 

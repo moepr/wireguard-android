@@ -51,7 +51,13 @@ public final class SrvTxtResolver {
     private static final String TAG = "SrvTxtResolver";
     /** 单次查询超时；多服务器串行时总耗时 ≈ 超时 × 服务器数 × 查询类型数 */
     private static final Duration DNS_TIMEOUT = Duration.ofSeconds(2);
-    private static final String[] DNS_SERVERS = {"223.5.5.5", "8.8.8.8", "1.1.1.1"};
+    /** 生产用公共 DNS；测试可通过 setDnsServers 注入本地服务器验证泛解析链路 */
+    @Nullable private static volatile String[] dnsServers = {"223.5.5.5", "8.8.8.8", "1.1.1.1"};
+
+    /** 仅供测试注入 DNS 服务器；传 null 恢复默认公共 DNS。 */
+    static void setDnsServers(@Nullable final String[] servers) {
+        dnsServers = servers;
+    }
 
     private SrvTxtResolver() {
     }
@@ -421,7 +427,8 @@ public final class SrvTxtResolver {
     @Nullable
     private static Record[] lookupRecords(final String name, final int type) {
         Record[] last = null;
-        for (final String server : DNS_SERVERS) {
+        final String[] servers = dnsServers != null ? dnsServers : new String[]{"223.5.5.5", "8.8.8.8", "1.1.1.1"};
+        for (final String server : servers) {
             last = runLookup(name, type, server);
             if (last != null && last.length > 0)
                 return last;
@@ -432,8 +439,16 @@ public final class SrvTxtResolver {
     @Nullable
     private static Record[] runLookup(final String name, final int type, final String dnsServer) {
         try {
-            final SimpleResolver resolver = new SimpleResolver(dnsServer);
-            resolver.setPort(53);
+            // dnsServer 可能是 "host:port"（测试注入本地 DNS），也可能是纯 IP/host。
+            final int portColon = dnsServer.lastIndexOf(':');
+            final boolean hasExplicitPort = portColon > 0 && portColon < dnsServer.length() - 1
+                    && dnsServer.substring(portColon + 1).chars().allMatch(Character::isDigit);
+            final String hostPart = hasExplicitPort ? dnsServer.substring(0, portColon) : dnsServer;
+            final SimpleResolver resolver = new SimpleResolver(java.net.InetAddress.getByName(hostPart));
+            if (hasExplicitPort)
+                resolver.setPort(Integer.parseInt(dnsServer.substring(portColon + 1)));
+            else
+                resolver.setPort(53);
             resolver.setTimeout(DNS_TIMEOUT);
             resolver.setTCP(false);
             resolver.setIgnoreTruncation(false);

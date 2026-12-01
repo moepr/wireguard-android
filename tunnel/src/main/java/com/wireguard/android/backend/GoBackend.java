@@ -29,10 +29,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import androidx.annotation.Nullable;
 import androidx.collection.ArraySet;
@@ -44,7 +46,15 @@ import androidx.collection.ArraySet;
 @NonNullForAll
 public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
+    /** 未配置 HandshakeTimeout 时的默认值（对齐 windows：5 分钟），0 也按默认处理 */
+    private static final int DEFAULT_HANDSHAKE_TIMEOUT_SEC = 300;
     private static final String TAG = "WireGuard/GoBackend";
+    /** 重连动作专用线程，避免监视器线程调用 stopHandshakeMonitor() 把自己 shutdownNow 掉 */
+    private static final ExecutorService RECONNECT_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        final Thread t = new Thread(r, "ReconnectWorker");
+        t.setDaemon(true);
+        return t;
+    });
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static CompletableFuture<VpnService> vpnService = new CompletableFuture<>();
     private final Context context;
@@ -52,6 +62,8 @@ public final class GoBackend implements Backend {
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
     @Nullable private ScheduledExecutorService handshakeMonitor;
+    /** 监视器代数：每次 start/stop 递增，用于丢弃旧代触发的过期重连 */
+    private final AtomicBoolean reconnectInFlight = new AtomicBoolean(false);
 
     /**
      * Public constructor for GoBackend.
@@ -376,51 +388,102 @@ public final class GoBackend implements Backend {
         tunnel.onStateChange(state);
     }
 
+    /**
+     * 监视器启动时刻。用于判断"从未握手"是否超过超时：对端换 IP 后可能一直握不上手，
+     * 此时 lastHandshake==0 会被旧逻辑跳过，必须按启动时间计时。
+     */
+    private volatile long monitorStartMillis = 0;
+
     private void startHandshakeMonitor(final Tunnel tunnel, final Config config) {
         final Optional<Integer> timeoutOpt = config.getInterface().getHandshakeTimeout();
-        if (timeoutOpt.isEmpty())
-            return;
-        final long timeoutSec = timeoutOpt.get();
+        // 未设置或设为 0 时用默认 300 秒，保证"不设置也有默认重连"；
+        // 只有负数才视为关闭（config 层已拒绝负数，这里仅防御）。
+        final long timeoutSec = timeoutOpt.orElse(DEFAULT_HANDSHAKE_TIMEOUT_SEC);
         if (timeoutSec <= 0)
             return;
         stopHandshakeMonitor();
+        monitorStartMillis = System.currentTimeMillis();
         handshakeMonitor = Executors.newSingleThreadScheduledExecutor(r -> {
             final Thread t = new Thread(r, "HandshakeMonitor");
             t.setDaemon(true);
             return t;
         });
+        // 检测周期固定为 30s 上限（原来 timeoutSec/2 在 timeout=1800 时要 15 分钟才查一次，
+        // TXT 变更或握手失效后反应太慢）；但至少让一个周期短于 timeout，避免超时判定滞后。
+        final long checkPeriodSec = Math.max(5, Math.min(30, Math.max(timeoutSec / 4, 5)));
         handshakeMonitor.scheduleWithFixedDelay(() -> {
             try {
+                if (currentTunnel != tunnel || currentConfig != config)
+                    return;
                 final Statistics stats = getStatistics(tunnel);
                 final long now = System.currentTimeMillis();
+
+                // 握手超时检测：兼容"从未握手"(lastHandshake==0) 的情况。
+                // TXT 泛解析不主动探测：超时后 performReconnect 会 resetResolution，
+                // 下次 getResolved() 用新时间戳前缀重新查询 TXT，自然拿到新地址。
                 boolean needReconnect = false;
                 for (final Key key : stats.peers()) {
                     final Statistics.PeerStats peerStats = stats.peer(key);
                     if (peerStats == null) continue;
                     final long lastHandshake = peerStats.latestHandshakeEpochMillis();
+                    final long elapsed;
                     if (lastHandshake > 0) {
-                        final long elapsed = now - lastHandshake;
-                        if (elapsed > timeoutSec * 1000L) {
-                            Log.w(TAG, "Handshake timeout for peer " + key.toBase64()
-                                    + " (elapsed=" + (elapsed / 1000) + "s, timeout=" + timeoutSec + "s). Reconnecting...");
-                            needReconnect = true;
-                        }
+                        elapsed = now - lastHandshake;
+                    } else {
+                        // 从未握手成功：从监视器启动时间开始算。
+                        elapsed = monitorStartMillis > 0 ? now - monitorStartMillis : 0;
+                    }
+                    if (elapsed > timeoutSec * 1000L) {
+                        Log.w(TAG, "Handshake timeout for peer " + key.toBase64()
+                                + " (lastHandshake=" + lastHandshake + ", elapsed="
+                                + (elapsed / 1000) + "s, timeout=" + timeoutSec + "s). Reconnecting...");
+                        needReconnect = true;
                     }
                 }
-                if (needReconnect) {
-                    // 重置DNS解析缓存
-                    for (final Peer peer : config.getPeers()) {
-                        peer.getEndpoint().ifPresent(InetEndpoint::resetResolution);
-                    }
-                    // 使用公共API重新连接，会触发新的DNS解析
-                    Log.i(TAG, "Performing handshake timeout reconnection for " + tunnel.getName());
-                    setState(tunnel, State.DOWN, null);
-                    setState(tunnel, State.UP, config);
+                if (needReconnect && reconnectInFlight.compareAndSet(false, true)) {
+                    // 关键：重连动作投递到独立线程执行。旧代码在 monitor 线程里调用
+                    // setState(DOWN)->stopHandshakeMonitor()->shutdownNow() 会中断自己，
+                    // 导致 UP 阶段的 DNS 重试 Thread.sleep 抛 InterruptedException、monitor
+                    // 不再重建，重连只成功一次甚至完全失败。
+                    final Config configToReconnect = config;
+                    RECONNECT_EXECUTOR.execute(() -> {
+                        try {
+                            performReconnect(tunnel, configToReconnect);
+                        } finally {
+                            reconnectInFlight.set(false);
+                        }
+                    });
                 }
             } catch (final Exception e) {
                 Log.w(TAG, "Handshake monitor error", e);
             }
-        }, timeoutSec, Math.max(timeoutSec / 2, 10), TimeUnit.SECONDS);
+        }, Math.min(timeoutSec, checkPeriodSec), checkPeriodSec, TimeUnit.SECONDS);
+    }
+
+    /** 在独立线程执行 DOWN->UP 重连；DNS 缓存重置后由 setStateInternal 重新解析。 */
+    private void performReconnect(final Tunnel tunnel, final Config config) {
+        try {
+            if (currentTunnel != tunnel || currentConfig != config)
+                return;
+            Log.i(TAG, "Performing handshake timeout reconnection for " + tunnel.getName());
+            // 重置 DNS 解析缓存，TXT/SRV 主机会重新走 SrvTxtResolver。
+            for (final Peer peer : config.getPeers()) {
+                peer.getEndpoint().ifPresent(InetEndpoint::resetResolution);
+            }
+            // 先停监视器再 DOWN，避免 DOWN 路径里重复 stop；UP 成功后会重建监视器。
+            stopHandshakeMonitor();
+            setState(tunnel, State.DOWN, null);
+            setState(tunnel, State.UP, config);
+        } catch (final Exception e) {
+            Log.w(TAG, "Handshake timeout reconnection failed", e);
+            // 重连失败也要恢复监视，否则彻底失去自愈能力。
+            try {
+                setState(tunnel, State.UP, config);
+                startHandshakeMonitor(tunnel, config);
+            } catch (final Exception e2) {
+                Log.w(TAG, "Failed to restore tunnel after reconnect failure", e2);
+            }
+        }
     }
 
     private void stopHandshakeMonitor() {

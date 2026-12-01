@@ -262,8 +262,9 @@ public final class Interface {
             sb.append("IncludedApplications = ").append(Attribute.join(includedApplications)).append('\n');
         listenPort.ifPresent(lp -> sb.append("ListenPort = ").append(lp).append('\n'));
         mtu.ifPresent(m -> sb.append("MTU = ").append(m).append('\n'));
-        // HandshakeTimeout 是 Android 后端(WgQuickBackend/GoBackend)专用参数，
-        // 不由 wg-quick 原生支持，不写入 wg-quick 配置文件
+        // HandshakeTimeout 必须写入持久化文件，否则设置无法保存；
+        // wg-quick 不识别此参数，WgQuickBackend 生成临时 conf 时会过滤掉这一行。
+        handshakeTimeout.ifPresent(t -> sb.append("HandshakeTimeout = ").append(t).append('\n'));
         sb.append("PrivateKey = ").append(keyPair.getPrivateKey().toBase64()).append('\n');
         return sb.toString();
     }

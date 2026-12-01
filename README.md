@@ -30,6 +30,7 @@ gradlew.bat assembleDebug
 - 原生库 `libwg-go.so` 在 MINGW 环境下使用系统 Go 编译，请确保 Go 已安装
 - 如无法从 `services.gradle.org` 下载 Gradle 发行版，可配置代理或手动下载到 `%GRADLE_USER_HOME%/wrapper/dists/`
 - macOS 用户可能需要 [flock(1)](https://github.com/discoteq/flock)
+- **实测**：Windows 原生环境完整编译 native 库会失败（缺 `uname`、`sys/mman.h`）。已验证可用的方式是在 **WSL** 中配 Linux 版 Android SDK/NDK 编译，详见 [TXT 泛解析 + 握手超时自动重连文档](docs/txt-wildcard-reconnect.md) 第 6 节。
 
 ### 构建选项
 
