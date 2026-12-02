@@ -68,14 +68,16 @@ public final class ToolsInstaller {
     }
 
     public int areInstalled() throws RootShellException {
-        if (INSTALL_DIR == null)
+        // RootShell 的 preamble 已把 localBinaryDir（code_cache/bin）加入 root shell 的 PATH，
+        // 工具由 extract() 释放到该目录后，wg/wg-quick 在 Magisk / KernelSU / APatch 下都可用，
+        // 不依赖模块把文件挂载到 /system。因此用 command -v 检查 PATH 即可。
+        try {
+            extract();
+        } catch (final IOException e) {
             return ERROR;
-        final StringBuilder script = new StringBuilder();
-        for (final String name : EXECUTABLES) {
-            script.append(String.format("cmp -s '%s' '%s' && ",
-                    new File(localBinaryDir, name).getAbsolutePath(),
-                    new File(INSTALL_DIR, name).getAbsolutePath()));
         }
+        final StringBuilder script = new StringBuilder();
+        script.append("command -v wg >/dev/null 2>&1 && command -v wg-quick >/dev/null 2>&1 && ");
         script.append("exit ").append(OsConstants.EALREADY).append(';');
         try {
             final int ret = rootShell.run(null, script.toString());
@@ -136,7 +138,26 @@ public final class ToolsInstaller {
     public int install() throws RootShellException, IOException {
         if (!context.getPackageName().startsWith("com.wireguard."))
             throw new SecurityException("The tools may only be installed system-wide from the main WireGuard app.");
-        return willInstallAsMagiskModule() ? installMagisk() : installSystem();
+        // 工具释放到 app 私有 bin 后，RootShell preamble 已把该目录加入 root shell PATH，
+        // wg/wg-quick 立即可用，无需依赖 Magisk/KernelSU 模块的 /system 挂载
+        // （KernelSU 默认不挂载模块 system/，需要 metamodule，故原模块方案在纯 KSU 下失效）。
+        // 用 root shell 验证 PATH 中确实能找到这两个工具，再报告成功。
+        extract();
+        final StringBuilder script = new StringBuilder();
+        script.append("command -v wg >/dev/null 2>&1 && command -v wg-quick >/dev/null 2>&1 && ");
+        script.append("exit ").append(OsConstants.EXIT_SUCCESS).append(';');
+        try {
+            final int ret = rootShell.run(null, script.toString());
+            return ret == OsConstants.EXIT_SUCCESS
+                    ? (YES | MAGISK)
+                    : ERROR;
+        } catch (final IOException ignored) {
+            return ERROR;
+        } catch (final RootShellException e) {
+            if (e.isIORelated())
+                return ERROR;
+            throw e;
+        }
     }
 
     private int installMagisk() throws RootShellException, IOException {
@@ -145,11 +166,11 @@ public final class ToolsInstaller {
 
         script.append("trap 'rm -rf /data/adb/modules/wireguard' INT TERM EXIT; ");
         script.append(String.format("rm -rf /data/adb/modules/wireguard/; mkdir -p /data/adb/modules/wireguard%s; ", INSTALL_DIR));
-        // module.prop 同时兼容 Magisk / KernelSU / APatch：
-        // - 移除 minMagisk（KSU/APatch 不识别）
-        // - KSU/APatch 依赖 id/name/version/versionCode 这几个通用字段
+        // module.prop 通用字段（Magisk / KernelSU / APatch 都识别）
         script.append("printf 'id=wireguard\nname=WireGuard Command Line Tools\nversion=1.0\nversionCode=1\nauthor=WireGuard\ndescription=Command line tools for WireGuard\n' > /data/adb/modules/wireguard/module.prop; ");
-        script.append("touch /data/adb/modules/wireguard/auto_mount; ");
+        // auto_mount 是旧 Magisk 机制，KernelSU/SukiSU 不识别；对照正常模块均无此文件，
+        // 保留它可能导致 KSU 将模块判定异常并自动 disable/remove。主动删除避免残留。
+        script.append("rm -f /data/adb/modules/wireguard/auto_mount; ");
         for (final String name : EXECUTABLES) {
             final File destination = new File("/data/adb/modules/wireguard" + INSTALL_DIR, name);
             script.append(String.format("cp '%s' '%s'; chmod 755 '%s'; chcon 'u:object_r:system_file:s0' '%s' || true; ",

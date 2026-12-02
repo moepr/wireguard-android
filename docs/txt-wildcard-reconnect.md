@@ -135,7 +135,8 @@ java -classpath "$(ls /mnt/c/Users/lyy/scoop/apps/gradle/current/lib/gradle-laun
   - `su` 定位改为 PATH + 绝对路径列表：`/data/adb/ksu/bin/su`（KernelSU）、`/data/adb/ap/bin/su`（APatch）、`/system/bin/su` 等，兼容 su 不在 PATH 的方案。
 - `ToolsInstaller.java`
   - 模块检测 `willInstallAsMagiskModule()` 从"仅 `/data/adb/modules` 且无 `/cache/.disable_magisk`"放宽为"只要 `/data/adb/modules` 存在"——Magisk 与 KernelSU/APatch 共用该模块目录。
-  - `module.prop` 去掉 `minMagisk`（KSU/APatch 不识别），保留通用字段 `id/name/version/versionCode`。
+  - `module.prop` 去掉 `minMagisk`（KSU/APatch 不识别），并移除 KSU 不认识的 `auto_mount` 标记。
+  - **不再依赖 /system 挂载**：KernelSU 默认不挂载模块的 `system/` 目录（需 metamodule），导致"安装命令行工具"在纯 KSU 下失效。改为把 wg/wg-quick 释放到 app 私有 `code_cache/bin`（RootShell preamble 已把该目录加入 root shell PATH），`areInstalled()`/`install()` 用 `command -v` 验证工具在 PATH 中可用即可。此方案在 Magisk / KernelSU / APatch 下一致工作，且无需重启。
 
 ## 8. 后续
 
