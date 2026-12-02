@@ -145,7 +145,10 @@ public final class ToolsInstaller {
 
         script.append("trap 'rm -rf /data/adb/modules/wireguard' INT TERM EXIT; ");
         script.append(String.format("rm -rf /data/adb/modules/wireguard/; mkdir -p /data/adb/modules/wireguard%s; ", INSTALL_DIR));
-        script.append("printf 'id=wireguard\nname=WireGuard Command Line Tools\nversion=1.0\nversionCode=1\nauthor=zx2c4\ndescription=Command line tools for WireGuard\nminMagisk=1500\n' > /data/adb/modules/wireguard/module.prop; ");
+        // module.prop 同时兼容 Magisk / KernelSU / APatch：
+        // - 移除 minMagisk（KSU/APatch 不识别）
+        // - KSU/APatch 依赖 id/name/version/versionCode 这几个通用字段
+        script.append("printf 'id=wireguard\nname=WireGuard Command Line Tools\nversion=1.0\nversionCode=1\nauthor=WireGuard\ndescription=Command line tools for WireGuard\n' > /data/adb/modules/wireguard/module.prop; ");
         script.append("touch /data/adb/modules/wireguard/auto_mount; ");
         for (final String name : EXECUTABLES) {
             final File destination = new File("/data/adb/modules/wireguard" + INSTALL_DIR, name);
@@ -191,7 +194,11 @@ public final class ToolsInstaller {
         synchronized (lock) {
             if (installAsMagiskModule == null) {
                 try {
-                    installAsMagiskModule = rootShell.run(null, "[ -d /data/adb/modules -a ! -f /cache/.disable_magisk ]") == OsConstants.EXIT_SUCCESS;
+                    // Magisk 和 KernelSU/APatch 都使用 /data/adb/modules 作为模块目录。
+                    // /cache/.disable_magisk 仅屏蔽 Magisk 本身，对 KSU 模块无意义，
+                    // 因此只要模块根目录存在就按模块方式安装。
+                    installAsMagiskModule = rootShell.run(null,
+                            "[ -d /data/adb/modules ]") == OsConstants.EXIT_SUCCESS;
                 } catch (final Exception ignored) {
                     installAsMagiskModule = false;
                 }

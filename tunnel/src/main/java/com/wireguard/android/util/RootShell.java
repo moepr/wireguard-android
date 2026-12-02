@@ -30,11 +30,20 @@ import androidx.annotation.Nullable;
 public class RootShell {
     private static final String SU = "su";
     private static final String TAG = "WireGuard/RootShell";
+    /** 常见 root 方案的 su 路径：Magisk / KernelSU / APatch 均可能在 PATH 之外 */
+    private static final String[] SU_PATHS = {
+            "/data/adb/ksu/bin/su",   // KernelSU
+            "/data/adb/ap/bin/su",    // APatch
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+    };
 
     private final File localBinaryDir;
     private final File localTemporaryDir;
     private final Object lock = new Object();
     private final String preamble;
+    private final String suCommand;
     @Nullable private Process process;
     @Nullable private BufferedReader stderr;
     @Nullable private OutputStreamWriter stdin;
@@ -46,8 +55,22 @@ public class RootShell {
         final String packageName = context.getPackageName();
         if (packageName.contains("'"))
             throw new RuntimeException("Impossibly invalid package name contains a single quote");
-        preamble = String.format("export CALLING_PACKAGE='%s' PATH=\"%s:$PATH\" TMPDIR='%s'; magisk --sqlite \"UPDATE policies SET notification=0, logging=0 WHERE uid=%d\" >/dev/null 2>&1; id -u\n",
+        // magisk 命令只在 Magisk 环境存在；KernelSU/APatch 没有它。
+        // 用 command -v 探测后再调用，避免纯 KSU 下执行不存在的命令干扰 shell 初始化。
+        preamble = String.format("export CALLING_PACKAGE='%s' PATH=\"%s:$PATH\" TMPDIR='%s'; "
+                        + "if command -v magisk >/dev/null 2>&1; then magisk --sqlite \"UPDATE policies SET notification=0, logging=0 WHERE uid=%d\" >/dev/null 2>&1; fi; id -u\n",
                 packageName, localBinaryDir, localTemporaryDir, android.os.Process.myUid());
+        suCommand = findSuCommand();
+    }
+
+    /** 在 PATH 和常见绝对路径中定位 su，兼容 KernelSU/APatch 把 su 放在 /data/adb 下的情况。 */
+    private static String findSuCommand() {
+        if (isExecutableInPath(SU))
+            return SU;
+        for (final String path : SU_PATHS)
+            if (new File(path).canExecute())
+                return path;
+        return SU;
     }
 
     private static boolean isExecutableInPath(final String name) {
@@ -131,7 +154,7 @@ public class RootShell {
     }
 
     public void start() throws IOException, RootShellException {
-        if (!isExecutableInPath(SU))
+        if (!new File(suCommand).canExecute() && !isExecutableInPath(SU))
             throw new RootShellException(Reason.NO_ROOT_ACCESS);
         synchronized (lock) {
             if (isRunning())
@@ -141,7 +164,7 @@ public class RootShell {
             if (!localTemporaryDir.isDirectory() && !localTemporaryDir.mkdirs())
                 throw new RootShellException(Reason.CREATE_TEMP_DIR_ERROR);
             try {
-                final ProcessBuilder builder = new ProcessBuilder().command(SU);
+                final ProcessBuilder builder = new ProcessBuilder().command(suCommand);
                 builder.environment().put("LC_ALL", "C");
                 try {
                     process = builder.start();

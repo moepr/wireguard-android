@@ -126,7 +126,18 @@ java -classpath "$(ls /mnt/c/Users/lyy/scoop/apps/gradle/current/lib/gradle-laun
 
 注：Go 依赖走 `/root/go/pkg/mod` 与 `/root/.cache/go-build` 缓存；首次构建会自动下载 Go 1.24.3 并打 runtime 补丁。
 
-## 7. 后续
+## 7. root 方案兼容（Magisk / KernelSU / APatch）
 
-- windows 端（`E:\AI_Project\windows\wireguard-windows`）有同类问题，本次未处理。
+内核态后端（wg-quick）依赖 root shell 与系统级模块安装。原本的实现假设 Magisk，在纯 KernelSU/APatch 环境会报"尚未获取 root 权限"、命令行工具装不上。已做如下兼容：
+
+- `RootShell.java`
+  - preamble 中的 `magisk --sqlite ...` 改为先 `command -v magisk` 探测再执行；KernelSU/APatch 没有 `magisk` 命令时不再干扰 shell 初始化。
+  - `su` 定位改为 PATH + 绝对路径列表：`/data/adb/ksu/bin/su`（KernelSU）、`/data/adb/ap/bin/su`（APatch）、`/system/bin/su` 等，兼容 su 不在 PATH 的方案。
+- `ToolsInstaller.java`
+  - 模块检测 `willInstallAsMagiskModule()` 从"仅 `/data/adb/modules` 且无 `/cache/.disable_magisk`"放宽为"只要 `/data/adb/modules` 存在"——Magisk 与 KernelSU/APatch 共用该模块目录。
+  - `module.prop` 去掉 `minMagisk`（KSU/APatch 不识别），保留通用字段 `id/name/version/versionCode`。
+
+## 8. 后续
+
+- windows 端（`E:\AI_Project\windows\wireguard-windows`）的同类问题已单独修复并合入上游，见 windows 仓库 `docs/txt-wildcard-reconnect.md`。
 - 若需调整默认超时或检测周期，改两个 backend 中的 `DEFAULT_HANDSHAKE_TIMEOUT_SEC` 与 `checkPeriodSec`。
